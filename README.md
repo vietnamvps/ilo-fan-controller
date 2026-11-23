@@ -31,6 +31,11 @@ A modern, responsive web application designed for **HPE ProLiant DL380 Gen9 (and
 
 ## ✨ Features
 
+- **🧠 Smart Thermal Auto Mode (Dynamic Autonomous Cooling):**
+  - Continuous 24/7 background daemon running inside Node.js that regulates all 6 chassis fans dynamically based on real-time hardware telemetry.
+  - Hardware-specific multi-bracket thermal curves for **CPUs (Intel Xeon E5 v3/v4)**, **SAS Storage Controllers (Smart Array P440ar)**, **PCIe 10GbE SFP+ / NVMe slots**, **RAM arrays**, and **Ambient Inlet temperature compensation**.
+  - **Smooth Anti-Hunting & Dwell Time:** Instant ramp-up on temperature spikes, 30-second thermal dwell hold on cooldown, and stepped deceleration (max 3% PWM per 15s cycle) with deadband filtering to eliminate irritating fan noise pitch oscillation.
+  - Fully autonomous: continues regulating fans in the background even when all browser tabs are closed.
 - **Dual-Protocol Hardware Integration:**
   - **SSH (Fan Hack):** Sends raw PWM commands (`fan p <bay_id> max <0-255>`) to control individual fan bays directly.
   - **Redfish REST API:** Telemetry polling for real-time temperatures (CPUs, Ambient/Inlet, Memory, PCIe slots, etc.).
@@ -55,6 +60,58 @@ A modern, responsive web application designed for **HPE ProLiant DL380 Gen9 (and
   - Optimized for desktop, tablet, and mobile devices (< 640px) without horizontal overflow.
 - **Zero-Config Persistent Storage:**
   - Embedded SQLite database stored in `/app/data/app.db`. No external database required.
+
+---
+
+## 🧠 Smart Thermal Auto Algorithm
+
+HPE ProLiant Gen9 servers feature an aggressive factory thermal algorithm (*Sea of Sensors*). Whenever third-party non-HPE hardware (such as standard Intel/Mellanox 10GbE SFP+ cards, PCIe NVMe host adapters, or non-HP SSDs) is installed, iLO 4 cannot communicate with proprietary HP thermal sensors and immediately triggers a failsafe, spinning all 6 chassis fans at **80% - 100% (sounding like a jet turbine)**.
+
+While the community `ilo4_unlock` mod allows clamping fan PWM via SSH (`fan p <bay> max <0-255>`), static fan speeds leave the server vulnerable during unexpected heavy workloads or require tedious manual readjustment.
+
+**Smart Thermal Auto** solves this problem permanently by running an autonomous thermal evaluation engine every 15 seconds in the Node.js runtime:
+
+```mermaid
+flowchart TD
+    A[iLO 4 Redfish API] -->|Poll Temperatures every 15s| B[Smart Auto Thermal Evaluator]
+    B --> C{Evaluate Component Curves}
+    C -->|Xeon E5 v3/v4| D[CPU Thermal Curve]
+    C -->|Smart Array P440ar| E[SAS Storage Controller Curve]
+    C -->|10GbE SFP+ / NVMe| F[PCIe Expansion Curve]
+    C -->|Inlet Ambient Sensor| G[Ambient Compensation]
+    D --> H[Select Highest Demanded Speed]
+    E --> H
+    F --> H
+    G --> H
+    H --> I[Hysteresis & Anti-Hunting Engine]
+    I -->|Temp Rising| J[Instant Ramp-Up]
+    I -->|Temp Dropping| K[30s Dwell Hold + Stepped Deceleration max -3%]
+    I -->|Oscillation <= 1%| L[Deadband Filter - Ignore SSH Spam]
+    J --> M[Sequential SSH Command Dispatch]
+    K --> M
+    M --> N[6 Chassis Fans Regulated]
+```
+
+### Component-Specific Thermal Curves
+
+Instead of using a naive global temperature, Smart Auto assesses each component class against its engineered operating temperature envelope:
+
+| Hardware Component | Normal Operating Range | Cooling Trigger Threshold | Fan Speed Behavior |
+| :--- | :---: | :---: | :--- |
+| **Intel Xeon E5 v3/v4 CPUs** | $35^\circ\text{C} - 55^\circ\text{C}$ | $> 42^\circ\text{C}$ | $\le 42^\circ\text{C}$: Safe Minimum (15% - 20%)<br>$43^\circ\text{C} - 55^\circ\text{C}$: $20\% \rightarrow 28\%$ (Silent)<br>$56^\circ\text{C} - 65^\circ\text{C}$: $28\% \rightarrow 42\%$ (Moderate)<br>$66^\circ\text{C} - 75^\circ\text{C}$: $42\% \rightarrow 65\%$ (Heavy load)<br>$76^\circ\text{C} - 82^\circ\text{C}$: $65\% \rightarrow 85\%$ (Intense)<br>$> 82^\circ\text{C}$: 100% Emergency Flush |
+| **SAS Smart Array P440ar (RAID)** | $50^\circ\text{C} - 65^\circ\text{C}$ | $> 60^\circ\text{C}$ | SAS ROC controllers run hot naturally (rated to $85^\circ\text{C}$). Only activates elevated airflow above $60^\circ\text{C}$, ramping to 35% at $72^\circ\text{C}$ and 65% at $80^\circ\text{C}$. |
+| **PCIe 10GbE SFP+ / NVMe Slots** | $45^\circ\text{C} - 58^\circ\text{C}$ | $> 58^\circ\text{C}$ | Prevents fan ramp-up when 10GbE optical transceivers sit at normal idle (~50°C). Ramps up smoothly only when PCIe temperatures exceed $58^\circ\text{C}$. |
+| **Registered DDR4 Memory (DIMMs)** | $35^\circ\text{C} - 50^\circ\text{C}$ | $> 50^\circ\text{C}$ | Scales fan speed smoothly from min speed up to 35% between $50^\circ\text{C}$ and $68^\circ\text{C}$. |
+| **Inlet Ambient (Room Temperature)** | $18^\circ\text{C} - 28^\circ\text{C}$ | $> 30^\circ\text{C}$ | When room temperature exceeds $30^\circ\text{C}$, the base fan speed floor automatically increases ($+1.5\%$ per $1^\circ\text{C}$) to compensate for warm intake air. |
+
+### Anti-Hunting, Hysteresis & Dwell Time
+
+Server fans in enterprise chassis produce high static pressure and irritating pitch whine if speed changes frequently. Smart Thermal Auto incorporates industrial control safeguards:
+
+1. **Immediate Reaction on Temperature Spikes:** When CPU or PCIe workloads jump suddenly, fans accelerate immediately within the current cycle to protect hardware.
+2. **Thermal Dwell Time (30 Seconds):** When workload finishes and temperature drops, fan speed is held for at least 2 cycles (30s) to exhaust heat soak stored in copper heatsinks and chassis fins.
+3. **Smooth Stepped Deceleration:** When ramping down, fans decelerate by at most **3% PWM per 15s cycle**, creating a smooth, unnoticeable acoustic transition.
+4. **Deadband Threshold ($\le 1\%$ PWM):** Micro-fluctuations within $\le 1\%$ are filtered out, protecting the iLO SSH daemon from unnecessary command spam.
 
 ---
 

@@ -31,6 +31,11 @@
 
 ## ✨ Tính năng Nổi bật
 
+- **🧠 Chế độ Tự động Thông minh (Smart Thermal Auto):**
+  - Tiến trình daemon chạy ngầm liên tục 24/7 trong Node.js tự động điều tốc cả 6 quạt theo dữ liệu nhiệt độ cảm biến phần cứng thời gian thực.
+  - Thuật toán đường cong nhiệt độ độc lập cho từng nhóm linh kiện: **CPU Intel Xeon E5 v3/v4**, **Cạc SAS RAID Smart Array P440ar**, **Khe cắm PCIe 10GbE SFP+ / NVMe**, **Mảng RAM DDR4 Registered**, và **Bù nhiệt độ phòng máy (Ambient Inlet)**.
+  - **Cơ chế chống rú giật & giữ nhiệt ổn định (Anti-Hunting & Dwell Time):** Tăng tốc tức thì khi gặp xung nhiệt (spike), duy trì quạt ít nhất 30 giây khi nhiệt độ hạ để giải phóng nhiệt tích tụ trong phiến tản đồng, và hạ tốc độ mượt mà từ từ (tối đa 3% PWM mỗi 15 giây) kết hợp lọc vùng chết (Deadband $\le 1\%$) giúp máy chủ vận hành êm ái tuyệt đối.
+  - Hoạt động hoàn toàn tự chủ: quạt vẫn được điều tốc liên tục trong container ngay cả khi bạn tắt trình duyệt hoặc không mở máy tính.
 - **Tích hợp Phần cứng Giao thức Kép:**
   - **SSH (Fan Hack):** Gửi trực tiếp lệnh PWM thô (`fan p <bay_id> max <0-255>`) tới từng quạt.
   - **Redfish REST API:** Đọc cảm biến nhiệt độ theo thời gian thực (CPU, Khí nạp/Inlet, RAM, Khe cắm PCIe, v.v.).
@@ -54,6 +59,58 @@
   - Tối ưu hiển thị hoàn hảo trên máy tính để bàn, máy tính bảng và điện thoại di động (< 640px).
 - **Lưu trữ Cục bộ Không cần Cấu hình:**
   - Sử dụng SQLite nhúng lưu tại `/app/data/app.db`. Không cần cài thêm bất kỳ cơ sở dữ liệu ngoài nào.
+
+---
+
+## 🧠 Thuật toán Điều tốc Thông minh (Smart Thermal Auto)
+
+Dòng máy chủ HPE ProLiant Gen9 sử dụng thuật toán giám sát nhiệt độ đa điểm khắt khe (*Sea of Sensors*). Khi cắm bất kỳ linh kiện bên thứ ba nào (như cạc mạng 10GbE SFP+ Intel/Mellanox, adapter PCIe NVMe, cạc đồ họa GPU hay ổ SSD chuẩn thường), iLO 4 không thể nhận dạng được chip cảm biến độc quyền của HPE và sẽ ngay lập tức kích hoạt cơ chế an toàn: **ép toàn bộ 6 quạt chạy 80% - 100% (hú to như động cơ máy bay phản lực)**.
+
+Mặc dù bản mod `ilo4_unlock` cho phép gửi lệnh SSH (`fan p <bay> max <0-255>`) để hãm trần quạt xuống mức êm ái, nhưng việc ghim tốc độ quạt cố định (như 25% hay 30%) sẽ khiến máy chủ dễ bị quá nhiệt khi chạy tác vụ nặng, hoặc bắt người dùng phải vào web chỉnh tay thủ công.
+
+**Smart Thermal Auto** giải quyết triệt để bài toán này bằng cơ chế đánh giá nhiệt độ tự động chu kỳ 15 giây chạy trực tiếp trong máy chủ Node.js:
+
+```mermaid
+flowchart TD
+    A[iLO 4 Redfish API] -->|Đọc nhiệt độ 15s/chu kỳ| B[Smart Auto Thermal Evaluator]
+    B --> C{Phân loại đường cong phần cứng}
+    C -->|Xeon E5 v3/v4| D[Đường cong nhiệt CPU]
+    C -->|Smart Array P440ar| E[Đường cong Controller SAS RAID]
+    C -->|10GbE SFP+ / NVMe| F[Đường cong cạc mở rộng PCIe]
+    C -->|Cảm biến khí nạp Inlet| G[Bù nhiệt độ phòng máy]
+    D --> H[Lấy mức quạt yêu cầu cao nhất]
+    E --> H
+    F --> H
+    G --> H
+    H --> I[Bộ điều phối Hysteresis & Chống rú giật]
+    I -->|Nhiệt độ tăng| J[Tăng tốc quạt tức thì]
+    I -->|Nhiệt độ hạ| K[Giữ nhiệt 30s Dwell + Hạ mượt tối đa -3%/chu kỳ]
+    I -->|Dao động vi mô <= 1%| L[Deadband Filter - Chống spam SSH]
+    J --> M[Gửi lệnh SSH tuần tự tới iLO]
+    K --> M
+    M --> N[6 Quạt Chassis được điều tốc hoàn hảo]
+```
+
+### Đường cong Nhiệt độ Theo Đặc Tính Phần Cứng
+
+Khác với các công cụ điều khiển thông thường chỉ lấy 1 mức nhiệt chung, Smart Thermal Auto đánh giá từng linh kiện dựa trên ngưỡng chịu nhiệt thực tế của chúng:
+
+| Linh kiện Phần cứng | Dải Nhiệt Hoạt Động Bình Thường | Ngưỡng Kích Hoạt Tăng Quạt | Hành Vi Điều Tốc Quạt |
+| :--- | :---: | :---: | :--- |
+| **CPU Intel Xeon E5 v3/v4** | $35^\circ\text{C} - 55^\circ\text{C}$ | $> 42^\circ\text{C}$ | $\le 42^\circ\text{C}$: Mức an toàn tối thiểu (15% - 20%), êm ái tuyệt đối (~30 dB)<br>$43^\circ\text{C} - 55^\circ\text{C}$: Tăng nhẹ $20\% \rightarrow 28\%$ (môi trường văn phòng)<br>$56^\circ\text{C} - 65^\circ\text{C}$: Tải trung bình $28\% \rightarrow 42\%$ (luồng khí tĩnh dồi dào)<br>$66^\circ\text{C} - 75^\circ\text{C}$: Tải nặng $42\% \rightarrow 65\%$ (giải nhiệt tích cực)<br>$76^\circ\text{C} - 82^\circ\text{C}$: Rất nóng $65\% \rightarrow 85\%$<br>$> 82^\circ\text{C}$: 100% Phản lực khẩn cấp |
+| **SAS Smart Array P440ar (RAID)** | $50^\circ\text{C} - 65^\circ\text{C}$ | $> 60^\circ\text{C}$ | Chip LSI ROC trên cạc SAS tỏa nhiệt tự nhiên ấm (an toàn tới $85^\circ\text{C}$). Chỉ kích hoạt quạt bổ sung khi vượt $60^\circ\text{C}$, tăng lên 35% tại $72^\circ\text{C}$ và 65% tại $80^\circ\text{C}$. |
+| **Cạc mạng 10GbE SFP+ / Khe NVMe** | $45^\circ\text{C} - 58^\circ\text{C}$ | $> 58^\circ\text{C}$ | Không làm quạt hú vô cớ khi module quang SFP+ ở nhiệt độ nhàn rỗi thông thường (~50°C). Chỉ tăng mượt quạt khi nhiệt độ khe cắm vượt $58^\circ\text{C}$. |
+| **RAM DDR4 Registered (DIMMs)** | $35^\circ\text{C} - 50^\circ\text{C}$ | $> 50^\circ\text{C}$ | Điều tiết quạt mượt mà từ min speed lên 35% trong khoảng nhiệt $50^\circ\text{C} - 68^\circ\text{C}$. |
+| **Khí nạp Phòng máy (Ambient Inlet)** | $18^\circ\text{C} - 28^\circ\text{C}$ | $> 30^\circ\text{C}$ | Khi phòng máy bị bí nhiệt ($> 30^\circ\text{C}$), hệ thống tự động bù thêm sàn quạt ($+1.5\%$ cho mỗi $1^\circ\text{C}$ tăng thêm) để đẩy nhanh tốc độ đối lưu khí. |
+
+### Cơ Chế Chống Rú Giật (Anti-Hunting), Dwell Time & Hysteresis
+
+Quạt chassis 2U của máy chủ doanh nghiệp có áp suất tĩnh rất lớn. Nếu tốc độ quạt thay đổi liên tục sẽ tạo ra âm thanh hú rít "lên bổng xuống trầm" cực kỳ khó chịu. Thuật toán tích hợp các tiêu chuẩn bảo vệ chuyên sâu:
+
+1. **Phản Ứng Tức Thì Khi Nhiệt Tăng:** Khi CPU hoặc linh kiện gặp tác vụ nặng đột ngột, quạt được tăng tốc ngay trong chu kỳ hiện tại để tránh tích nhiệt.
+2. **Thời Gian Giữ Nhiệt Ổn Định (Dwell Time 30 Giây):** Khi tải kết thúc và nhiệt độ hạ, quạt được duy trì nguyên tốc độ trong ít nhất 2 chu kỳ (30 giây) để tản sạch nhiệt dư thừa trong phiến tản nhiệt đồng và thanh dẫn nhiệt trước khi hạ tốc.
+3. **Giảm Tốc Từ Từ Theo Từng Nấc:** Khi hạ tốc độ, quạt chỉ giảm tối đa **3% PWM mỗi chu kỳ 15 giây**, loại bỏ hoàn toàn hiện tượng tụt sốc âm thanh.
+4. **Bộ Lọc Vùng Chết (Deadband $\le 1\%$ PWM):** Bỏ qua các dao động nhiệt vi mô nhỏ hơn hoặc bằng 1% để tránh việc gửi lệnh SSH liên tục lên card iLO.
 
 ---
 
