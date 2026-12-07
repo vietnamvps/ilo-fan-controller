@@ -9,6 +9,11 @@ let mockCpu1Temp = 42;
 let mockCpu2Temp = 44;
 let mockAmbientTemp = 25;
 
+// Cache & request deduplication for weak iLO 4 ARM9 controller
+let lastValidThermal: { host: string; data: ServerThermalData; fetchedAt: number } | null = null;
+let inFlightThermal: Promise<ServerThermalData> | null = null;
+const THERMAL_CACHE_TTL_MS = 3000;
+
 // Cấu hình các thuật toán mã hóa tương thích với chip HP iLO 4
 const ILO_SSH_ALGORITHMS: Record<string, string[]> = {
   kex: [
@@ -62,7 +67,9 @@ function httpsGetJson(urlStr: string, authHeader: string, timeoutMs = 8000, redi
           headers: {
             Authorization: authHeader,
             Accept: "application/json",
+            Connection: "close",
           },
+          agent: false,
           // Mặc định false do iLO 4 xuất xưởng dùng SSL tự ký; cấu hình true qua env khi có CA nội bộ
           rejectUnauthorized: process.env.ILO_REJECT_UNAUTHORIZED === "true",
           timeout: timeoutMs,
@@ -115,7 +122,27 @@ function httpsGetJson(urlStr: string, authHeader: string, timeoutMs = 8000, redi
   });
 }
 
-export async function fetchServerThermal(): Promise<ServerThermalData> {
+async function fetchRedfishThermalWithRetry(url: string, authHeader: string): Promise<Record<string, unknown>> {
+  try {
+    return await httpsGetJson(url, authHeader, 15000);
+  } catch (firstErr) {
+    const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+    const isTransient =
+      msg.includes("Hết thời gian chờ") ||
+      msg.includes("socket hang up") ||
+      msg.includes("ECONNRESET") ||
+      msg.includes("ETIMEDOUT");
+
+    if (!isTransient) {
+      throw firstErr;
+    }
+
+    await new Promise((r) => setTimeout(r, 500));
+    return await httpsGetJson(url, authHeader, 15000);
+  }
+}
+
+export async function fetchServerThermal(forceRefresh = false): Promise<ServerThermalData> {
   const config = getIloConfig();
 
   // Nếu người dùng bật Mock mode hoặc chưa điền IP host thì trả về dữ liệu mô phỏng
@@ -127,65 +154,98 @@ export async function fetchServerThermal(): Promise<ServerThermalData> {
     };
   }
 
-  try {
-    const authHeader = "Basic " + Buffer.from(`${config.username}:${config.password || ""}`).toString("base64");
-    const url = `https://${config.host}:${config.httpPort || 443}/redfish/v1/Chassis/1/Thermal`;
-
-    const data = await httpsGetJson(url, authHeader, 7000);
-
-    const fans: FanStatus[] = [];
-    if (Array.isArray(data.Fans)) {
-      data.Fans.forEach((fan: Record<string, unknown>, idx: number) => {
-        const name = (fan.FanName as string) || `Fan ${idx + 1}`;
-        const speed = typeof fan.CurrentReading === "number" ? fan.CurrentReading : 0;
-        const statusStr = (fan.Status as { Health?: string })?.Health || "OK";
-        
-        fans.push({
-          name,
-          index: idx,
-          speed,
-          status: statusStr === "OK" ? "OK" : statusStr === "Warning" ? "Warning" : "Critical",
-          units: (fan.Units as string) || "%",
-        });
-      });
-    }
-
-    const temperatures: TempSensor[] = [];
-    if (Array.isArray(data.Temperatures)) {
-      data.Temperatures.forEach((temp: Record<string, unknown>) => {
-        const name = (temp.Name as string) || "Sensor";
-        const reading = typeof temp.ReadingCelsius === "number" ? temp.ReadingCelsius : 0;
-        const crit = typeof temp.UpperThresholdCritical === "number" ? temp.UpperThresholdCritical : undefined;
-        const statusStr = (temp.Status as { Health?: string })?.Health || "OK";
-
-        temperatures.push({
-          name,
-          temperature: reading,
-          criticalThreshold: crit,
-          status: statusStr === "OK" ? "OK" : statusStr === "Warning" ? "Warning" : "Critical",
-        });
-      });
-    }
-
-    return {
-      fans: fans.length > 0 ? fans : getSimulatedFans(mockFanSpeeds),
-      temperatures: temperatures.length > 0 ? temperatures : getSimulatedTemperatures(),
-      lastUpdated: new Date().toISOString(),
-      serverModel: "HPE ProLiant DL380 Gen9",
-      iloFirmware: "iLO 4 v2.77 (Fan Mod)",
-      isMock: false,
-      iloHost: config.host,
-    };
-  } catch (error) {
-    console.warn("Lỗi đọc dữ liệu Redfish từ iLO thật:", error);
-    const sim = getSimulatedThermalData(config.minFanSpeed);
-    return {
-      ...sim,
-      isMock: false, // Người dùng đã cài đặt iLO nên KHÔNG PHẢI Mock mode
-      connectionError: error instanceof Error ? error.message : String(error),
-      iloHost: config.host,
-    };
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    lastValidThermal &&
+    lastValidThermal.host === config.host &&
+    now - lastValidThermal.fetchedAt < THERMAL_CACHE_TTL_MS
+  ) {
+    return lastValidThermal.data;
   }
+
+  if (inFlightThermal) {
+    return inFlightThermal;
+  }
+
+  inFlightThermal = (async () => {
+    try {
+      const authHeader = "Basic " + Buffer.from(`${config.username}:${config.password || ""}`).toString("base64");
+      const url = `https://${config.host}:${config.httpPort || 443}/redfish/v1/Chassis/1/Thermal`;
+
+      const data = await fetchRedfishThermalWithRetry(url, authHeader);
+
+      const fans: FanStatus[] = [];
+      if (Array.isArray(data.Fans)) {
+        data.Fans.forEach((fan: Record<string, unknown>, idx: number) => {
+          const name = (fan.FanName as string) || `Fan ${idx + 1}`;
+          const speed = typeof fan.CurrentReading === "number" ? fan.CurrentReading : 0;
+          const statusStr = (fan.Status as { Health?: string })?.Health || "OK";
+
+          fans.push({
+            name,
+            index: idx,
+            speed,
+            status: statusStr === "OK" ? "OK" : statusStr === "Warning" ? "Warning" : "Critical",
+            units: (fan.Units as string) || "%",
+          });
+        });
+      }
+
+      const temperatures: TempSensor[] = [];
+      if (Array.isArray(data.Temperatures)) {
+        data.Temperatures.forEach((temp: Record<string, unknown>) => {
+          const name = (temp.Name as string) || "Sensor";
+          const reading = typeof temp.ReadingCelsius === "number" ? temp.ReadingCelsius : 0;
+          const crit = typeof temp.UpperThresholdCritical === "number" ? temp.UpperThresholdCritical : undefined;
+          const statusStr = (temp.Status as { Health?: string })?.Health || "OK";
+
+          temperatures.push({
+            name,
+            temperature: reading,
+            criticalThreshold: crit,
+            status: statusStr === "OK" ? "OK" : statusStr === "Warning" ? "Warning" : "Critical",
+          });
+        });
+      }
+
+      const result: ServerThermalData = {
+        fans: fans.length > 0 ? fans : getSimulatedFans(mockFanSpeeds),
+        temperatures: temperatures.length > 0 ? temperatures : getSimulatedTemperatures(),
+        lastUpdated: new Date().toISOString(),
+        serverModel: "HPE ProLiant DL380 Gen9",
+        iloFirmware: "iLO 4 v2.77 (Fan Mod)",
+        isMock: false,
+        iloHost: config.host,
+      };
+
+      lastValidThermal = { host: config.host, data: result, fetchedAt: Date.now() };
+      return result;
+    } catch (error) {
+      console.warn("Lỗi đọc dữ liệu Redfish từ iLO thật:", error);
+      const errMessage = error instanceof Error ? error.message : String(error);
+
+      if (lastValidThermal && lastValidThermal.host === config.host) {
+        return {
+          ...lastValidThermal.data,
+          connectionError: errMessage,
+          iloHost: config.host,
+        };
+      }
+
+      const sim = getSimulatedThermalData(config.minFanSpeed);
+      return {
+        ...sim,
+        isMock: false, // Người dùng đã cài đặt iLO nên KHÔNG PHẢI Mock mode
+        connectionError: errMessage,
+        iloHost: config.host,
+      };
+    } finally {
+      inFlightThermal = null;
+    }
+  })();
+
+  return inFlightThermal;
 }
 
 export type FanLogItem =
@@ -338,7 +398,7 @@ export async function setFanSpeeds(fansToUpdate: { index: number; speed: number 
 
         // Wait short period then fetch updated fans from iLO Redfish
         setTimeout(async () => {
-          const thermal = await fetchServerThermal();
+          const thermal = await fetchServerThermal(true);
           resolve({
             success: true,
             message: `Đã áp dụng tốc độ quạt qua SSH thành công!`,
