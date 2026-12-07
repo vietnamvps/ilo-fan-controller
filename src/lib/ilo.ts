@@ -272,52 +272,60 @@ export async function setFanSpeeds(fansToUpdate: { index: number; speed: number 
             });
             continue;
           }
-          // ilo4_unlock (Silence of the Fans) syntax: fan p <bay> max <0-255>
+          // ilo4_unlock (Silence of the Fans) syntax:
+          // Set both min and max PWM to rawVal so fans ramp UP when currently lower (e.g. 9% -> 30%)
+          // as well as cap DOWN when currently higher (e.g. 80% -> 30%).
           const rawVal = Math.max(0, Math.min(255, Math.ceil((item.speed / 100) * 255)));
-          const cmd = `fan p ${item.index} max ${rawVal}`;
+          const cmds = [
+            `fan p ${item.index} min ${rawVal}`,
+            `fan p ${item.index} max ${rawVal}`,
+          ];
 
-          await new Promise<void>((cmdResolve) => {
-            const timeoutTimer = setTimeout(() => {
-              logs.push({
-                key: "dashboard.logs.items.sshCmdTimeout",
-                params: { index: item.index + 1, cmd },
-                type: "warn",
-              });
-              cmdResolve();
-            }, 3000);
-
-            conn.exec(cmd, (err, stream) => {
-              if (err) {
-                clearTimeout(timeoutTimer);
+          for (const cmd of cmds) {
+            await new Promise<void>((cmdResolve) => {
+              const timeoutTimer = setTimeout(() => {
                 logs.push({
-                  key: "dashboard.logs.items.sshCmdError",
-                  params: { cmd, error: err.message },
-                  type: "error",
+                  key: "dashboard.logs.items.sshCmdTimeout",
+                  params: { index: item.index + 1, cmd },
+                  type: "warn",
                 });
                 cmdResolve();
-                return;
-              }
-              let output = "";
-              stream.on("data", (data: Buffer) => {
-                output += data.toString();
-              });
-              stream.stderr.on("data", (data: Buffer) => {
-                output += data.toString();
-              });
-              stream.on("close", () => {
-                clearTimeout(timeoutTimer);
-                const trimmed = output.trim();
-                if (trimmed) {
-                  logs.push(`[ILO-SSH] ${trimmed}`);
+              }, 3000);
+
+              conn.exec(cmd, (err, stream) => {
+                if (err) {
+                  clearTimeout(timeoutTimer);
+                  logs.push({
+                    key: "dashboard.logs.items.sshCmdError",
+                    params: { cmd, error: err.message },
+                    type: "error",
+                  });
+                  cmdResolve();
+                  return;
                 }
-                logs.push({
-                  key: "dashboard.logs.items.fanConfigured",
-                  params: { index: item.index + 1, rawVal, speed: item.speed },
-                  type: "info",
+                let output = "";
+                stream.on("data", (data: Buffer) => {
+                  output += data.toString();
                 });
-                cmdResolve();
+                stream.stderr.on("data", (data: Buffer) => {
+                  output += data.toString();
+                });
+                stream.on("close", () => {
+                  clearTimeout(timeoutTimer);
+                  const trimmed = output.trim();
+                  if (trimmed) {
+                    logs.push(`[ILO-SSH] ${trimmed}`);
+                  }
+                  cmdResolve();
+                });
               });
             });
+          }
+
+          logs.push({
+            key: "dashboard.logs.items.fanConfigured",
+            params: { index: item.index + 1, rawVal, speed: item.speed },
+            type: "info",
           });
         }
 
@@ -337,7 +345,7 @@ export async function setFanSpeeds(fansToUpdate: { index: number; speed: number 
             logs,
             fans: thermal.fans,
           });
-        }, 1500);
+        }, 2500);
       })
       .on("error", (err) => {
         hasError = true;
